@@ -6,11 +6,16 @@ from __future__ import annotations
 import sys
 from dataclasses import replace
 
-from agent.citation_validator import validate_output_citations, verify_mcp_references
+from agent.citation_validator import (
+    validate_factual_grounding,
+    validate_output_citations,
+    verify_mcp_references,
+)
 from agent.config import load_settings
 from agent.extractor import extract_request_information
 from agent.graph import RequestTriageAgent
 from agent.mcp_client import MCPPolicyClient
+from agent.recommender import evaluate_retrieved_evidence
 from agent.schemas import (
     ClassificationOutput,
     ExtractionOutput,
@@ -93,7 +98,53 @@ def test_workflow_blocks_hallucinated_llm_citation_in_recommendation() -> None:
     assert "POL-999" not in resp.recommendation
     assert "fake_policy.md" not in resp.recommendation
     assert "POL-001" in resp.recommendation
+    assert resp.policy_information_sufficient is False
+    assert "human reviewer" in resp.recommendation.lower()
     assert resp.policy_references == [REAL_COI_REF]
+
+
+def test_workflow_blocks_ungrounded_factual_claim_with_valid_citation() -> None:
+    def _respond(schema, _msgs):
+        if schema is ClassificationOutput:
+            return ClassificationOutput(category="policy_guidance")
+        if schema is ExtractionOutput:
+            return ExtractionOutput(category="policy_guidance", policy_topic="conflicts of interest")
+        if schema is RecommendationOutput:
+            return RecommendationOutput(
+                evidence_sufficient=True,
+                recommendation="The policy says employees will receive compensation within 5 days (POL-001).",
+                reasoning="Cited POL-001.",
+            )
+        raise AssertionError(schema)
+
+    agent = RequestTriageAgent(
+        settings=load_settings(),
+        chat_model=FakeStructuredChatModel(responder=_respond),
+        mcp_client=StubMCPPolicyClient(results=[REAL_COI_REF]),  # type: ignore[arg-type]
+    )
+
+    resp = agent.triage("What guidance applies to possible conflicts of interest?")
+    assert resp.policy_information_sufficient is False
+    assert "compensation" not in resp.recommendation.lower()
+    assert "5 days" not in resp.recommendation.lower()
+    assert "POL-001" in resp.recommendation
+    assert "human reviewer" in resp.recommendation.lower()
+
+
+def test_workflow_blocks_ungrounded_non_numeric_claim_with_valid_citation() -> None:
+    grounding = validate_factual_grounding(
+        recommendation="POL-001 guarantees automatic severance pay and remote stipends.",
+        allowed_references=[REAL_COI_REF],
+        user_request="What guidance applies to possible conflicts of interest?",
+    )
+    assert grounding.is_grounded is False
+
+
+def test_evaluate_retrieved_evidence_does_not_assume_sufficiency_before_eval() -> None:
+    evaluation = evaluate_retrieved_evidence([REAL_COI_REF], retrieval_error=None)
+    assert evaluation.policy_found is True
+    assert evaluation.evidence_sufficient is False
+    assert evaluation.requires_human_review is True
 
 
 def test_workflow_rejects_tampered_mcp_reference_programmatically() -> None:
@@ -240,6 +291,8 @@ def test_llm_timeout_handled_gracefully_across_stages() -> None:
     assert isinstance(resp2, TriageResponse)
     assert resp2.recommended_action == "provide_policy_guidance"
     assert resp2.policy_references == [REAL_COI_REF]
+    assert resp2.policy_information_sufficient is False
+    assert "human reviewer" in resp2.recommendation.lower()
     assert "POL-001" in resp2.recommendation
     assert resp2.advisory is True
 

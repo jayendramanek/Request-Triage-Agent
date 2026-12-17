@@ -8,7 +8,7 @@ import logging
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from agent.citation_validator import validate_output_citations
+from agent.citation_validator import validate_factual_grounding, validate_output_citations
 from agent.llm import LLMInvocationError, invoke_structured_llm
 from agent.prompts import RECOMMENDATION_SYSTEM_PROMPT
 from agent.schemas import (
@@ -40,7 +40,11 @@ def evaluate_retrieved_evidence(
     policy_references: list[PolicyReference],
     retrieval_error: str | None,
 ) -> EvidenceEvaluation:
-    """Perform deterministic baseline evaluation of MCP policy retrieval output."""
+    """Perform deterministic pre-synthesis evaluation of MCP policy retrieval output.
+
+    Note: Retrieving a document does not by itself establish evidence sufficiency;
+    sufficiency stays False until content evaluation confirms support.
+    """
     if retrieval_error:
         return EvidenceEvaluation(
             policy_found=False,
@@ -59,9 +63,12 @@ def evaluate_retrieved_evidence(
 
     return EvidenceEvaluation(
         policy_found=True,
-        evidence_sufficient=True,
-        requires_human_review=False,
-        evaluation_summary=f"Retrieved {len(policy_references)} relevant policy reference(s).",
+        evidence_sufficient=False,
+        requires_human_review=True,
+        evaluation_summary=(
+            f"Retrieved {len(policy_references)} verified policy reference(s); "
+            "pending content sufficiency evaluation."
+        ),
     )
 
 
@@ -69,18 +76,20 @@ def _deterministic_excerpt_fallback(
     policy_references: list[PolicyReference],
     reason_prefix: str,
 ) -> tuple[str, str]:
-    """Build a strictly grounded response directly from verified MCP excerpts."""
+    """Conservatively present verified MCP excerpts and recommend human review."""
     citations = "; ".join(
         f"{ref.policy_id} ({ref.source_filename})" for ref in policy_references
     )
     top_excerpt = policy_references[0].relevant_excerpt
     recommendation = (
-        f"Based on the retrieved synthetic policy {citations}, review the following "
-        f"guidance: {top_excerpt} (Advisory only; not a final business decision.)"
+        f"Retrieved verified synthetic policy excerpt from {citations}: {top_excerpt} "
+        "Because automated evidence sufficiency could not be confirmed, please consult "
+        "a human reviewer (HR or Ethics & Compliance) before acting. "
+        "(Advisory only; not a final business decision.)"
     )
     reasoning = (
         f"Policy search returned {len(policy_references)} verified reference(s) ({citations}). "
-        f"{reason_prefix}"
+        f"{reason_prefix} Sufficiency is marked false and human review is recommended."
     )
     return recommendation, reasoning
 
@@ -144,7 +153,7 @@ def build_grounded_recommendation(
     try:
         synth = invoke_structured_llm(chat_model, RecommendationOutput, messages)
 
-        # Programmatic citation validation against MCP-returned PolicyReference list
+        # 1. Programmatic identifier citation validation
         citation_check = validate_output_citations(
             texts=[synth.recommendation, synth.reasoning],
             allowed_references=policy_references,
@@ -160,10 +169,24 @@ def build_grounded_recommendation(
                 reason_prefix=(
                     "Generated LLM prose cited unverified policy source(s) "
                     f"({', '.join(citation_check.invalid_policy_ids + citation_check.invalid_filenames)}) "
-                    "not returned by MCP, so output was replaced with verified excerpt citations."
+                    "not returned by MCP."
                 ),
             )
-            return action, recommendation, reasoning, evidence_evaluation.evidence_sufficient
+            return action, recommendation, reasoning, False
+
+        # 2. Programmatic factual-claim grounding check
+        grounding_check = validate_factual_grounding(
+            recommendation=synth.recommendation,
+            allowed_references=policy_references,
+            user_request=user_request,
+        )
+        if not grounding_check.is_grounded:
+            logger.warning("Blocked ungrounded factual claim in LLM output: %s", grounding_check.reason)
+            recommendation, reasoning = _deterministic_excerpt_fallback(
+                policy_references=policy_references,
+                reason_prefix=grounding_check.reason or "Generated recommendation failed factual grounding.",
+            )
+            return action, recommendation, reasoning, False
 
         if not synth.evidence_sufficient:
             recommendation = (
@@ -175,9 +198,12 @@ def build_grounded_recommendation(
 
         return action, synth.recommendation, synth.reasoning, True
     except LLMInvocationError as exc:
-        logger.warning("Falling back to deterministic recommendation synthesis: %s", exc)
+        logger.warning("Falling back conservatively due to LLM error during evidence evaluation: %s", exc)
         recommendation, reasoning = _deterministic_excerpt_fallback(
             policy_references=policy_references,
-            reason_prefix=f"LLM synthesis fell back to direct policy excerpt presentation due to: {exc}",
+            reason_prefix=(
+                f"Automated evidence evaluation could not complete ({exc}), so retrieved "
+                "excerpts are shown conservatively without claiming sufficiency."
+            ),
         )
-        return action, recommendation, reasoning, evidence_evaluation.evidence_sufficient
+        return action, recommendation, reasoning, False

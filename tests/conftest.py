@@ -200,13 +200,25 @@ def build_rule_based_fake_llm(
                     reasoning="The request includes both a concern description and incident period, matching the intake requirements in the synthetic policies.",
                 )
 
+            if "participating in or influencing" in user_text:
+                return RecommendationOutput(
+                    evidence_sufficient=True,
+                    recommendation=(
+                        "Under the Conflict of Interest Policy (POL-001, conflict_of_interest_policy.md), "
+                        "employees must promptly disclose any situation that may create an actual or perceived "
+                        "conflict of interest before participating in or influencing a related business decision. "
+                        "This recommendation is advisory."
+                    ),
+                    reasoning="Retrieved Section 2 excerpt from POL-001 directly answers the employee's conflict of interest guidance question.",
+                )
+
             return RecommendationOutput(
                 evidence_sufficient=True,
                 recommendation=(
                     "Under the Conflict of Interest Policy (POL-001, conflict_of_interest_policy.md), "
-                    "employees must promptly disclose actual or potential conflicts, recuse themselves from "
-                    "affected decisions, and report concerns via the Ethics and Compliance Intake Portal. "
-                    "This recommendation is advisory."
+                    "employees should disclose possible conflicts of interest promptly, recuse from affected "
+                    "procurement or business decisions, and submit concerns through the Ethics and Compliance "
+                    "Intake Portal. This recommendation is advisory."
                 ),
                 reasoning="Retrieved excerpts from POL-001 directly answer the employee's conflict of interest guidance question.",
             )
