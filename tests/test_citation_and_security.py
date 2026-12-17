@@ -140,6 +140,19 @@ def test_workflow_blocks_ungrounded_non_numeric_claim_with_valid_citation() -> N
     assert grounding.is_grounded is False
 
 
+def test_per_sentence_grounding_blocks_mixed_grounded_and_hallucinated_sentence() -> None:
+    mixed = validate_factual_grounding(
+        recommendation=(
+            "Employees must promptly disclose any situation that may create an actual or "
+            "perceived conflict of interest before participating in a related business decision (POL-001). "
+            "Employees will also receive automatic severance stipends and relocation vouchers."
+        ),
+        allowed_references=[REAL_COI_REF],
+        user_request="What guidance applies to possible conflicts of interest?",
+    )
+    assert mixed.is_grounded is False
+
+
 def test_evaluate_retrieved_evidence_does_not_assume_sufficiency_before_eval() -> None:
     evaluation = evaluate_retrieved_evidence([REAL_COI_REF], retrieval_error=None)
     assert evaluation.policy_found is True

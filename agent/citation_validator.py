@@ -171,15 +171,40 @@ def validate_output_citations(
     )
 
 
+def _split_sentences(text: str) -> list[str]:
+    """Split generated text into non-empty sentences for per-claim grounding checks."""
+    return [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
+
+
+def _references_for_sentence(
+    sentence: str,
+    allowed_references: list[PolicyReference],
+) -> list[PolicyReference]:
+    """Return the specific cited PolicyReferences if a sentence names POL-XXX or *.md, else all."""
+    cited_ids = {m.group(0).upper() for m in _POLICY_ID_PATTERN.finditer(sentence)}
+    cited_files = {m.group(0).lower() for m in _POLICY_FILE_PATTERN.finditer(sentence)}
+    if not cited_ids and not cited_files:
+        return allowed_references
+    matched = [
+        ref
+        for ref in allowed_references
+        if ref.policy_id.upper() in cited_ids or ref.source_filename.lower() in cited_files
+    ]
+    return matched if matched else allowed_references
+
+
 def validate_factual_grounding(
     recommendation: str,
     allowed_references: list[PolicyReference],
     user_request: str = "",
+    reasoning: str = "",
 ) -> FactualGroundingResult:
-    """Verify generated recommendation claims against retrieved excerpts and user request.
+    """Verify every factual claim sentence against retrieved excerpts and user request.
 
-    Catches ungrounded numeric/monetary/timeline claims (e.g., "within 5 days") and
-    claims composed predominantly of domain terms absent from retrieved excerpts.
+    Checks:
+    1. Numeric/monetary/timeline claims across recommendation and reasoning.
+    2. Sentence-by-sentence domain-term grounding against either the specifically cited
+       policy reference(s) in that sentence or the full retrieved reference set.
     """
     if not allowed_references:
         return FactualGroundingResult(
@@ -188,14 +213,14 @@ def validate_factual_grounding(
             reason="No verified policy references exist to support factual claims.",
         )
 
-    evidence_text = " ".join(
+    all_evidence_text = " ".join(
         f"{ref.policy_title} {ref.relevant_excerpt}" for ref in allowed_references
     )
-    allowed_corpus = f"{evidence_text} {user_request}"
+    full_allowed_corpus = f"{all_evidence_text} {user_request}"
 
-    # 1. Numeric / monetary / timeline grounding check
-    rec_numbers = _extract_numbers_and_amounts(recommendation)
-    allowed_numbers = _extract_numbers_and_amounts(allowed_corpus)
+    # 1. Numeric / monetary / timeline grounding check across recommendation + reasoning
+    rec_numbers = _extract_numbers_and_amounts(f"{recommendation} {reasoning}")
+    allowed_numbers = _extract_numbers_and_amounts(full_allowed_corpus)
     ungrounded_nums = sorted(num for num in rec_numbers if num not in allowed_numbers)
     if ungrounded_nums:
         return FactualGroundingResult(
@@ -203,38 +228,46 @@ def validate_factual_grounding(
             ungrounded_numbers=ungrounded_nums,
             grounding_ratio=0.0,
             reason=(
-                "Recommendation introduced unsupported numeric/timeline claim(s) "
+                "Generated output introduced unsupported numeric/timeline claim(s) "
                 f"not found in retrieved policy excerpts: {', '.join(ungrounded_nums)}."
             ),
         )
 
-    # 2. Domain-term grounding check
-    rec_tokens = _content_tokens(recommendation)
-    if not rec_tokens:
-        return FactualGroundingResult(is_grounded=True, grounding_ratio=1.0)
+    # 2. Per-sentence factual grounding check against cited passage(s)
+    sentences = _split_sentences(recommendation)
+    min_ratio = 1.0
+    for sentence in sentences:
+        sent_tokens = _content_tokens(sentence)
+        if len(sent_tokens) < 3:
+            continue
 
-    # Match both exact and normalized tokens against retrieved evidence + user request
-    allowed_tokens = _content_tokens(allowed_corpus)
-    raw_allowed_words = set(re.findall(r"[a-z]+", allowed_corpus.lower()))
-    grounded = {
-        tok for tok in rec_tokens if tok in allowed_tokens or tok in raw_allowed_words
-    }
-    ungrounded_terms = sorted(rec_tokens - grounded)
-    ratio = len(grounded) / len(rec_tokens)
-
-    if len(rec_tokens) >= 3 and ratio < 0.45:
-        return FactualGroundingResult(
-            is_grounded=False,
-            ungrounded_terms=ungrounded_terms,
-            grounding_ratio=round(ratio, 3),
-            reason=(
-                "Recommendation relies on domain terms not supported by retrieved policy "
-                f"excerpts ({', '.join(ungrounded_terms[:5])})."
-            ),
+        target_refs = _references_for_sentence(sentence, allowed_references)
+        target_evidence = " ".join(
+            f"{ref.policy_title} {ref.relevant_excerpt}" for ref in target_refs
         )
+        sent_corpus = f"{target_evidence} {user_request}"
+        allowed_tokens = _content_tokens(sent_corpus)
+        raw_allowed_words = set(re.findall(r"[a-z]+", sent_corpus.lower()))
+
+        grounded = {
+            tok for tok in sent_tokens if tok in allowed_tokens or tok in raw_allowed_words
+        }
+        ungrounded_terms = sorted(sent_tokens - grounded)
+        ratio = len(grounded) / len(sent_tokens)
+        min_ratio = min(min_ratio, ratio)
+
+        if ratio < 0.45:
+            return FactualGroundingResult(
+                is_grounded=False,
+                ungrounded_terms=ungrounded_terms,
+                grounding_ratio=round(ratio, 3),
+                reason=(
+                    "Claim sentence relies on domain terms not supported by the cited "
+                    f"policy passage ({', '.join(ungrounded_terms[:5])})."
+                ),
+            )
 
     return FactualGroundingResult(
         is_grounded=True,
-        ungrounded_terms=ungrounded_terms,
-        grounding_ratio=round(ratio, 3),
+        grounding_ratio=round(min_ratio, 3),
     )

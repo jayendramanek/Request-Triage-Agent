@@ -179,6 +179,7 @@ def build_grounded_recommendation(
             recommendation=synth.recommendation,
             allowed_references=policy_references,
             user_request=user_request,
+            reasoning=synth.reasoning,
         )
         if not grounding_check.is_grounded:
             logger.warning("Blocked ungrounded factual claim in LLM output: %s", grounding_check.reason)

@@ -135,7 +135,7 @@ Validation is implemented deterministically in `agent/validator.py` via `validat
 ## 11. Evidence Evaluation, Citation Validation & Security
 
 - **Programmatic MCP Citation Verification (`agent/citation_validator.py`)**: Every `PolicyReference` returned by MCP is verified against the real files in `policies/` (`source_filename` exists without path traversal, `policy_id` matches the document header, and `relevant_excerpt` appears in the document).
-- **Programmatic Output Citation & Factual-Grounding Validation**: LLM-generated `recommendation` and `reasoning` text is scanned for `POL-\d+` IDs and `*.md` filenames AND checked via `validate_factual_grounding` for unsupported numeric/timeline claims (e.g. invented deadlines or dollar amounts) or ungrounded domain terms; any unverified citation or unsupported factual claim triggers conservative fallback to verified excerpts (`policy_information_sufficient = False`) and recommends human review.
+- **Programmatic Output Citation & Factual-Grounding Validation**: LLM-generated `recommendation` and `reasoning` text is scanned for `POL-\d+` IDs and `*.md` filenames AND checked sentence-by-sentence via `validate_factual_grounding` against the specifically cited policy passage(s) for unsupported numeric/timeline claims (e.g. invented deadlines or dollar amounts) or ungrounded domain terms; any unverified citation or unsupported factual claim triggers conservative fallback to verified excerpts (`policy_information_sufficient = False`) and recommends human review.
 - **Prompt-Injection & Unsupported Extraction Defense (`agent/security.py`)**: Untrusted inputs are sanitized, scanned for instruction-override/role-hijack/policy-fabrication patterns, wrapped in `<employee_request>` delimiters, and post-checked (`filter_unsupported_extractions`) so LLM-hallucinated case references, periods, or vague placeholders are stripped before validation.
 - **Evidence Sufficiency States (`agent/recommender.py`)**:
   - **A. Relevant policy found & evidence sufficient:** Synthesizes grounded guidance with verified citations.
@@ -452,11 +452,11 @@ Tests are deterministic and run without network access or external LLM APIs (usi
 ## 21. Test Results
 
 Observed automated test output:
-- **Local Python 3.12.10 (`.venv\Scripts\python.exe -m pytest -v`):** `60 passed in 7.93s`
-- **Linux Docker container (`docker compose --profile test run --rm triage-tests`):** `60 passed in 9.09s`
+- **Local Python 3.12.10 (`.venv\Scripts\python.exe -m pytest -v`):** `61 passed in 8.22s`
+- **Linux Docker container (`docker compose --profile test run --rm triage-tests`):** `61 passed in 9.28s`
 
 Verified test modules:
-- `tests/test_citation_and_security.py` (13 passed): authentic & tampered MCP reference verification, hallucinated LLM citation blocking, ungrounded numeric/non-numeric factual claim blocking, conservative sufficiency on fallback, prompt-injection defense, unsupported/vague extraction filtering, LLM timeouts across stages, and MCP subprocess timeout handling.
+- `tests/test_citation_and_security.py` (14 passed): authentic & tampered MCP reference verification, hallucinated LLM citation blocking, per-sentence ungrounded numeric/non-numeric factual claim blocking, conservative sufficiency on fallback, prompt-injection defense, unsupported/vague extraction filtering, LLM timeouts across stages, and MCP subprocess timeout handling.
 - `tests/test_classification.py` (6 passed): all 4 categories, malformed LLM output, LLM connection failure.
 - `tests/test_mcp_failure.py` (5 passed): MCP tool failure, broken subprocess command, malformed JSON payload, `isError` payload, direct `MCPConnectionError`.
 - `tests/test_mcp_integration.py` (3 passed): real STDIO tool listing (`["search_policy"]`), real STDIO policy retrieval + controlled empty search, end-to-end `RequestTriageAgent` with real MCP server.
@@ -493,4 +493,4 @@ AI coding assistance (Antigravity / Gemini) was used during development to scaff
 All generated code, schemas, MCP tool payloads, error-handling paths, and documentation were reviewed and validated locally by:
 - Inspecting all implemented modules (`agent/`, `mcp_server/`, `policies/`, `main.py`, `tests/`).
 - Resolving real runtime findings discovered during execution (updating `FastMCP` to `MCPServer` for `mcp==2.3.0`, replacing `scikit-learn` with pure-Python TF-IDF due to Windows Application Control DLL blocking, and refining synthetic policy phrasing to avoid false keyword hits on out-of-scope queries).
-- Running the full automated suite (`pytest -v`) locally and inside Docker (`60 passed`).
+- Running the full automated suite (`pytest -v`) locally and inside Docker (`61 passed`).

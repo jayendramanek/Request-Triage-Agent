@@ -179,12 +179,13 @@ def build_rule_based_fake_llm(
                 )
 
             if "existing_case_follow_up" in user_text:
+                channel_phrase = " through the Case Intake Desk" if "Case Intake Desk" in user_text else ""
                 return RecommendationOutput(
                     evidence_sufficient=True,
                     recommendation=(
-                        "Do not submit a duplicate new request. Follow up on your existing case "
-                        "through the Case Intake Desk using your case reference or approximate submission "
-                        "period (POL-002, case_management_policy.md). This recommendation is advisory."
+                        f"Do not submit a duplicate new request. Follow up on your existing case{channel_phrase} "
+                        "using your case reference or approximate submission period (POL-002, case_management_policy.md). "
+                        "This recommendation is advisory."
                     ),
                     reasoning="Case Management Policy (POL-002) instructs employees to follow up using their submission period or case reference rather than opening a duplicate request.",
                 )
