@@ -1,0 +1,147 @@
+"""Policy evidence evaluation and grounded advisory recommendation synthesis."""
+
+from __future__ import annotations
+
+import json
+import logging
+
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
+
+from agent.llm import LLMInvocationError, invoke_structured_llm
+from agent.prompts import RECOMMENDATION_SYSTEM_PROMPT
+from agent.schemas import (
+    EvidenceEvaluation,
+    ExtractedInformation,
+    PolicyReference,
+    RecommendationOutput,
+    RecommendedAction,
+    RequestCategory,
+)
+
+logger = logging.getLogger(__name__)
+
+_CATEGORY_TO_ACTION: dict[RequestCategory, RecommendedAction] = {
+    "new_request": "submit_new_request",
+    "existing_case_follow_up": "follow_up_existing_case",
+    "policy_guidance": "provide_policy_guidance",
+    "other_or_unclear": "request_missing_information",
+}
+
+
+def target_action_for_category(category: RequestCategory) -> RecommendedAction:
+    """Return the allowed recommended_action for a validated category."""
+    return _CATEGORY_TO_ACTION.get(category, "request_missing_information")
+
+
+def evaluate_retrieved_evidence(
+    policy_references: list[PolicyReference],
+    retrieval_error: str | None,
+) -> EvidenceEvaluation:
+    """Perform deterministic baseline evaluation of MCP policy retrieval output."""
+    if retrieval_error:
+        return EvidenceEvaluation(
+            policy_found=False,
+            evidence_sufficient=False,
+            requires_human_review=True,
+            evaluation_summary=f"Policy retrieval failed: {retrieval_error}",
+        )
+
+    if not policy_references:
+        return EvidenceEvaluation(
+            policy_found=False,
+            evidence_sufficient=False,
+            requires_human_review=True,
+            evaluation_summary="No matching synthetic policy documents were found for this request.",
+        )
+
+    return EvidenceEvaluation(
+        policy_found=True,
+        evidence_sufficient=True,
+        requires_human_review=False,
+        evaluation_summary=f"Retrieved {len(policy_references)} relevant policy reference(s).",
+    )
+
+
+def build_grounded_recommendation(
+    user_request: str,
+    category: RequestCategory,
+    extracted_information: ExtractedInformation,
+    policy_references: list[PolicyReference],
+    evidence_evaluation: EvidenceEvaluation,
+    retrieval_error: str | None,
+    chat_model: BaseChatModel,
+) -> tuple[RecommendedAction, str, str, bool]:
+    """Synthesize an advisory recommendation strictly grounded in retrieved policy evidence."""
+    action = target_action_for_category(category)
+
+    # Case D: MCP server unavailable or retrieval error
+    if retrieval_error:
+        recommendation = (
+            "Policy guidance could not be retrieved because the policy search service "
+            "encountered an error. Please consult Human Resources or Ethics & Compliance "
+            "for human review rather than acting on unverified assumptions. "
+            "(Advisory only; not a final business decision.)"
+        )
+        reasoning = (
+            f"The request was classified as '{category}' with sufficient input details, "
+            f"but policy retrieval failed ({retrieval_error}). To avoid fabricating policy "
+            "guidance, no policy citations were generated."
+        )
+        return action, recommendation, reasoning, False
+
+    # Case B: Controlled empty search result (unsupported or uncovered topic)
+    if not policy_references:
+        recommendation = (
+            "No matching guidance was found in the available synthetic policy documents "
+            "for this request. Please escalate this inquiry to Human Resources or an "
+            "appropriate human reviewer for assistance. "
+            "(Advisory only; not a final business decision.)"
+        )
+        reasoning = (
+            f"The MCP policy search executed successfully for category '{category}', "
+            "but returned zero matching policy documents. Per grounding rules, no "
+            "unsupported policy guidance is provided."
+        )
+        return action, recommendation, reasoning, False
+
+    # Cases A and C: Retrieved policies exist -> evaluate relevance with LLM
+    evidence_payload = [ref.model_dump() for ref in policy_references]
+    prompt_content = (
+        f"Employee request: {user_request.strip()}\n"
+        f"Category: {category}\n"
+        f"Extracted information: {extracted_information.model_dump_json()}\n"
+        f"Retrieved policy references (JSON):\n{json.dumps(evidence_payload, indent=2)}"
+    )
+    messages = [
+        SystemMessage(content=RECOMMENDATION_SYSTEM_PROMPT),
+        HumanMessage(content=prompt_content),
+    ]
+
+    try:
+        synth = invoke_structured_llm(chat_model, RecommendationOutput, messages)
+        if not synth.evidence_sufficient:
+            recommendation = (
+                f"{synth.recommendation} Because retrieved policy evidence is not fully "
+                "sufficient, please consult a human reviewer (HR or Ethics & Compliance) "
+                "for clarification. (Advisory only; not a final business decision.)"
+            )
+            return action, recommendation, synth.reasoning, False
+
+        return action, synth.recommendation, synth.reasoning, True
+    except LLMInvocationError as exc:
+        logger.warning("Falling back to deterministic recommendation synthesis: %s", exc)
+        # Safe fallback strictly summarizing the returned MCP excerpts without inventing anything
+        citations = "; ".join(
+            f"{ref.policy_id} ({ref.source_filename})" for ref in policy_references
+        )
+        top_excerpt = policy_references[0].relevant_excerpt
+        recommendation = (
+            f"Based on the retrieved synthetic policy {citations}, review the following "
+            f"guidance: {top_excerpt} (Advisory only; not a final business decision.)"
+        )
+        reasoning = (
+            f"Policy search returned {len(policy_references)} reference(s) ({citations}). "
+            f"LLM synthesis fell back to direct policy excerpt presentation due to: {exc}"
+        )
+        return action, recommendation, reasoning, evidence_evaluation.evidence_sufficient

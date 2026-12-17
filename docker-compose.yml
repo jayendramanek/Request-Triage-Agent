@@ -1,0 +1,85 @@
+services:
+  triage-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: request-triage-agent:latest
+    container_name: request-triage-agent
+    stdin_open: true
+    tty: true
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.0}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30}
+      MCP_SERVER_COMMAND: ${MCP_SERVER_COMMAND:-auto}
+      MCP_SERVER_ARGS: ${MCP_SERVER_ARGS:--m mcp_server.server}
+      MCP_REQUEST_TIMEOUT_SECONDS: ${MCP_REQUEST_TIMEOUT_SECONDS:-15}
+      MCP_MAX_RESULTS: ${MCP_MAX_RESULTS:-3}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: "no"
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: request-triage-agent:latest
+    profiles: ["ollama"]
+    depends_on:
+      - ollama
+    stdin_open: true
+    tty: true
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      LLM_PROVIDER: ollama
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b}
+      OLLAMA_BASE_URL: http://ollama:11434
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.0}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-60}
+      MCP_SERVER_COMMAND: auto
+      MCP_SERVER_ARGS: -m mcp_server.server
+      MCP_REQUEST_TIMEOUT_SECONDS: ${MCP_REQUEST_TIMEOUT_SECONDS:-15}
+      MCP_MAX_RESULTS: ${MCP_MAX_RESULTS:-3}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    restart: "no"
+
+  triage-tests:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: request-triage-agent:latest
+    profiles: ["test"]
+    entrypoint: ["python", "-m", "pytest"]
+    command: ["-v"]
+
+  mcp-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: request-triage-agent:latest
+    profiles: ["mcp"]
+    stdin_open: true
+    entrypoint: ["python", "-m", "mcp_server.server"]
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: triage-ollama
+    profiles: ["ollama"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  ollama_data:
