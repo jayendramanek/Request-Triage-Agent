@@ -126,19 +126,22 @@ Validation is implemented deterministically in `agent/validator.py` via `validat
 ## 10. Policy Retrieval Approach
 
 `mcp_server/policy_search.py` implements `HybridPolicyRetriever` over heading-level sections parsed from the four Markdown documents in `policies/`:
-- **Tokenization & Stop-word Filtering**: Normalizes tokens, applies light plural folding, and removes English stop words plus generic policy meta-terms (`policy`, `company`, `employee`, etc.) so out-of-scope queries do not falsely match.
-- **Hybrid Scoring**: Combines unigram/bigram TF-IDF cosine similarity (`0.60` weight) with normalized keyword overlap (`0.40` weight), plus a small category-affinity tie-breaker (`+0.05`) applied only when genuine lexical overlap (`base_score >= 0.15`) already exists.
+- **Tokenization, Stemming & Concept Normalization**: Applies lightweight morphological normalization (`-ies`, `-ly`, `-ing`, `-ed`, plural folding), removes English stop words plus generic policy/time meta-terms (`policy`, `company`, `employee`, `days`, `many`, etc.), and maps domain paraphrases (`penalized`/`fired` → retaliation, `side business`/`supplier` → conflict of interest, `second ticket` → case follow-up) into canonical concept clusters.
+- **Hybrid Scoring**: Combines word & concept TF-IDF cosine similarity (`0.45`), character 3–4 gram TF-IDF similarity (`0.25`), and normalized term/concept overlap (`0.30`), plus a small category-affinity tie-breaker (`+0.04`) applied only when genuine lexical/concept overlap (`base_score >= 0.16`) exists.
 - **Controlled Empty Results**: Returns `[]` when no section meets the relevance threshold, avoiding fabricated or irrelevant matches.
 
 ---
 
-## 11. Evidence Evaluation
+## 11. Evidence Evaluation, Citation Validation & Security
 
-`evaluate_retrieved_evidence` (`agent/recommender.py`) handles four distinct states:
-- **A. Relevant policy found & evidence sufficient:** Synthesizes grounded guidance with exact `policy_id`, `source_filename`, and `relevant_excerpt` citations.
-- **B. No matching policy found (`[]`):** Sets `policy_information_sufficient = False`, returns `policy_references = []`, and recommends escalation/human review without inventing an answer.
-- **C. Policy found but evidence insufficient:** Sets `policy_information_sufficient = False`, explains the limitation, and recommends human review.
-- **D. MCP server unavailable / error:** Sets `retrieval_error`, `policy_information_sufficient = False`, `policy_references = []`, and explains the retrieval failure.
+- **Programmatic MCP Citation Verification (`agent/citation_validator.py`)**: Every `PolicyReference` returned by MCP is verified against the real files in `policies/` (`source_filename` exists without path traversal, `policy_id` matches the document header, and `relevant_excerpt` appears in the document).
+- **Programmatic Output Citation Validation**: LLM-generated `recommendation` and `reasoning` text is scanned for `POL-\d+` IDs and `*.md` filenames; any citation not returned by MCP triggers rejection and deterministic fallback to verified excerpts.
+- **Prompt-Injection & Unsupported Extraction Defense (`agent/security.py`)**: Untrusted inputs are sanitized, scanned for instruction-override/role-hijack/policy-fabrication patterns, wrapped in `<employee_request>` delimiters, and post-checked (`filter_unsupported_extractions`) so LLM-hallucinated case references, periods, or vague placeholders are stripped before validation.
+- **Evidence Sufficiency States (`agent/recommender.py`)**:
+  - **A. Relevant policy found & evidence sufficient:** Synthesizes grounded guidance with verified citations.
+  - **B. No matching policy found (`[]`):** Sets `policy_information_sufficient = False` and recommends human review without inventing an answer.
+  - **C. Policy found but evidence insufficient:** Sets `policy_information_sufficient = False`, explains the limitation, and recommends human review.
+  - **D. MCP server unavailable / error:** Sets `retrieval_error`, `policy_information_sufficient = False`, `policy_references = []`, and explains the retrieval failure.
 
 ---
 
@@ -196,6 +199,7 @@ Allowed `recommended_action` values:
 z2oneAI-int-task/
 ├── agent/
 │   ├── __init__.py
+│   ├── citation_validator.py
 │   ├── classifier.py
 │   ├── config.py
 │   ├── extractor.py
@@ -206,6 +210,7 @@ z2oneAI-int-task/
 │   ├── prompts.py
 │   ├── recommender.py
 │   ├── schemas.py
+│   ├── security.py
 │   ├── state.py
 │   └── validator.py
 ├── mcp_server/
@@ -220,6 +225,7 @@ z2oneAI-int-task/
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py
+│   ├── test_citation_and_security.py
 │   ├── test_classification.py
 │   ├── test_mcp_failure.py
 │   ├── test_mcp_integration.py
@@ -446,14 +452,15 @@ Tests are deterministic and run without network access or external LLM APIs (usi
 ## 21. Test Results
 
 Observed automated test output:
-- **Local Python 3.12.10 (`.venv\Scripts\python.exe -m pytest -v`):** `42 passed in 14.78s`
-- **Linux Docker container (`docker compose --profile test run --rm triage-tests`):** `42 passed in 5.07s`
+- **Local Python 3.12.10 (`.venv\Scripts\python.exe -m pytest -v`):** `57 passed in 31.37s`
+- **Linux Docker container (`docker compose --profile test run --rm triage-tests`):** `57 passed in 9.56s`
 
 Verified test modules:
+- `tests/test_citation_and_security.py` (10 passed): authentic & tampered MCP reference verification, hallucinated LLM citation blocking, prompt-injection defense, unsupported/vague extraction filtering, LLM timeouts across stages, and MCP subprocess timeout handling.
 - `tests/test_classification.py` (6 passed): all 4 categories, malformed LLM output, LLM connection failure.
 - `tests/test_mcp_failure.py` (5 passed): MCP tool failure, broken subprocess command, malformed JSON payload, `isError` payload, direct `MCPConnectionError`.
 - `tests/test_mcp_integration.py` (3 passed): real STDIO tool listing (`["search_policy"]`), real STDIO policy retrieval + controlled empty search, end-to-end `RequestTriageAgent` with real MCP server.
-- `tests/test_policy_search.py` (5 passed): conflict of interest retrieval, case follow-up retrieval, multi-policy retrieval, unsupported relocation query returning `[]`, invalid/empty query handling.
+- `tests/test_policy_search.py` (10 passed): conflict of interest retrieval, case follow-up retrieval, multi-policy retrieval, paraphrased/semantic queries (retaliation/privacy, supplier side business, duplicate ticket, specialist escalation), unsupported relocation & parental leave queries returning `[]`, invalid/empty query handling.
 - `tests/test_validation.py` (10 passed): all deterministic category rules (`new_request`, `existing_case_follow_up`, `policy_guidance`, `other_or_unclear`, placeholder rejection).
 - `tests/test_workflow.py` (13 passed): all 4 core assessment scenarios plus complete/partial/missing variants, insufficient evidence handling, malformed LLM output, and malformed MCP output.
 
@@ -486,4 +493,4 @@ AI coding assistance (Antigravity / Gemini) was used during development to scaff
 All generated code, schemas, MCP tool payloads, error-handling paths, and documentation were reviewed and validated locally by:
 - Inspecting all implemented modules (`agent/`, `mcp_server/`, `policies/`, `main.py`, `tests/`).
 - Resolving real runtime findings discovered during execution (updating `FastMCP` to `MCPServer` for `mcp==2.3.0`, replacing `scikit-learn` with pure-Python TF-IDF due to Windows Application Control DLL blocking, and refining synthetic policy phrasing to avoid false keyword hits on out-of-scope queries).
-- Running the full automated suite (`pytest -v`) and verifying all 42 unit and real MCP STDIO integration tests pass.
+- Running the full automated suite (`pytest -v`) locally and inside Docker (`57 passed`).

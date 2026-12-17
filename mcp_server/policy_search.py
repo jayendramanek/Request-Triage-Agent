@@ -12,9 +12,9 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Standard English stop words + generic policy meta-terms so out-of-scope
-# queries like "international relocation reimbursement policy" do not falsely
-# match solely on words such as "policy" or "company".
+# Standard English stop words + generic policy/time meta-terms so out-of-scope
+# queries like "international relocation reimbursement policy" or
+# "How many days of parental leave do employees get?" do not falsely match.
 ENGLISH_STOP_WORDS = frozenset(
     {
         "a", "about", "above", "after", "again", "against", "all", "am", "an", "and",
@@ -58,10 +58,55 @@ GENERIC_QUERY_TERMS = frozenset(
         "rules",
         "matter",
         "regarding",
+        "day",
+        "days",
+        "many",
+        "much",
+        "get",
+        "gets",
     }
 )
 
 STOP_WORDS = ENGLISH_STOP_WORDS | GENERIC_QUERY_TERMS
+
+# Canonical semantic concept clusters to improve matching for paraphrased queries
+# without diluting out-of-scope topic rejection.
+CONCEPT_GROUPS: dict[str, set[str]] = {
+    "concept_conflict": {
+        "conflict", "interest", "procurement", "vendor", "supplier", "contractor",
+        "contract", "financial", "family", "relationship", "bribe", "kickback",
+        "impartial", "bias", "objective",
+    },
+    "concept_disclosure": {
+        "disclose", "disclosure", "declare", "recuse", "recusal", "abstain",
+        "step", "participating", "participation",
+    },
+    "concept_report_concern": {
+        "report", "reporting", "submit", "submission", "concern", "misconduct",
+        "violation", "ethic", "ethical", "speak", "raise", "flag", "whistleblow",
+        "portal", "helpline", "intake", "file",
+    },
+    "concept_retaliation": {
+        "retaliation", "retaliate", "retaliatory", "reprisal", "penalize",
+        "penalized", "punish", "punished", "fired", "backlash", "harass",
+        "good", "faith", "protected",
+    },
+    "concept_confidentiality": {
+        "confidential", "confidentiality", "private", "privacy", "secret",
+        "anonymity", "anonymous", "discreet",
+    },
+    "concept_case_followup": {
+        "case", "ticket", "reference", "update", "status", "follow", "followup",
+        "pending", "progress", "submitted", "previously", "earlier", "prior",
+        "duplicate", "second", "resubmit", "refile", "again",
+    },
+    "concept_escalation": {
+        "escalate", "escalation", "human", "advisor", "specialist", "reviewer",
+        "review", "clarify", "clarification", "ambiguous", "unclear", "exception",
+    },
+}
+
+_TOKEN_TO_CONCEPTS: dict[str, list[str]] = {}
 
 CATEGORY_POLICY_HINTS: dict[str, set[str]] = {
     "new_request": {"POL-001", "POL-004"},
@@ -87,26 +132,73 @@ class PolicySection:
         return f"{self.policy_title} {self.section_heading} {self.content}"
 
 
+def _normalize_token(tok: str) -> str:
+    """Apply lightweight morphological normalization for English policy terms."""
+    if len(tok) > 5 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 5 and tok.endswith("ly"):
+        return tok[:-2]
+    if len(tok) > 5 and tok.endswith("ing"):
+        return tok[:-3]
+    if len(tok) > 4 and tok.endswith("ed"):
+        return tok[:-2]
+    if tok.endswith("s") and len(tok) > 4 and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
+
+
+def _init_concept_map() -> None:
+    for _concept_name, _members in CONCEPT_GROUPS.items():
+        for _member in _members:
+            norm = _normalize_token(_member)
+            _TOKEN_TO_CONCEPTS.setdefault(_member, []).append(_concept_name)
+            if norm != _member:
+                _TOKEN_TO_CONCEPTS.setdefault(norm, []).append(_concept_name)
+
+
+_init_concept_map()
+
+
 def _ordered_tokens(text: str) -> list[str]:
-    """Extract normalized meaningful tokens in order while preserving unigrams."""
+    """Extract normalized meaningful tokens in order."""
     raw_tokens = re.findall(r"[a-z0-9]+", text.lower())
     tokens: list[str] = []
     for tok in raw_tokens:
         if len(tok) < 3 or tok in STOP_WORDS:
             continue
-        # Light plural normalization so "conflicts" matches "conflict"
-        if tok.endswith("s") and len(tok) > 4 and not tok.endswith("ss"):
-            tokens.append(tok[:-1])
-        else:
-            tokens.append(tok)
+        norm = _normalize_token(tok)
+        if norm in STOP_WORDS:
+            continue
+        tokens.append(norm)
     return tokens
 
 
-def _ngrams(tokens: list[str]) -> list[str]:
-    """Build unigrams and bigrams for TF-IDF similarity scoring."""
-    grams = list(tokens)
+def _expand_concepts(tokens: list[str]) -> list[str]:
+    """Expand meaningful tokens with canonical domain concept identifiers."""
+    expanded = list(tokens)
+    for tok in tokens:
+        for concept in _TOKEN_TO_CONCEPTS.get(tok, []):
+            expanded.append(concept)
+    return expanded
+
+
+def _word_and_concept_ngrams(tokens: list[str]) -> list[str]:
+    """Build unigrams, bigrams, and canonical concept tags for TF-IDF scoring."""
+    grams = _expand_concepts(tokens)
     for i in range(len(tokens) - 1):
         grams.append(f"{tokens[i]} {tokens[i + 1]}")
+    return grams
+
+
+def _char_ngrams(tokens: list[str], n_min: int = 3, n_max: int = 4) -> list[str]:
+    """Build character n-grams across normalized tokens for morphological similarity."""
+    grams: list[str] = []
+    for tok in tokens:
+        padded = f"<{tok}>"
+        for n in range(n_min, n_max + 1):
+            if len(padded) >= n:
+                for i in range(len(padded) - n + 1):
+                    grams.append(padded[i : i + n])
     return grams
 
 
@@ -214,27 +306,41 @@ def _cosine_similarity(vec_a: dict[str, float], vec_b: dict[str, float]) -> floa
 
 
 class HybridPolicyRetriever:
-    """Hybrid keyword + TF-IDF cosine similarity retriever for synthetic policies."""
+    """Hybrid keyword, concept, word TF-IDF, and char n-gram retriever."""
 
     def __init__(
         self,
         policies_dir: Path | str | None = None,
-        min_score: float = 0.15,
+        min_score: float = 0.16,
     ) -> None:
         self.policies_dir = Path(policies_dir) if policies_dir else DEFAULT_POLICIES_DIR
         self.min_score = min_score
         self.sections: list[PolicySection] = []
-        self._section_tokens: list[set[str]] = []
-        self._idf: dict[str, float] = {}
-        self._section_vectors: list[dict[str, float]] = []
+        self._section_terms: list[set[str]] = []
+        self._word_idf: dict[str, float] = {}
+        self._char_idf: dict[str, float] = {}
+        self._section_word_vectors: list[dict[str, float]] = []
+        self._section_char_vectors: list[dict[str, float]] = []
         self._load_policies()
 
-    def _compute_tfidf_vector(self, terms: list[str]) -> dict[str, float]:
+    @staticmethod
+    def _build_idf(docs: list[list[str]]) -> dict[str, float]:
+        n_docs = len(docs)
+        df_counts: Counter[str] = Counter()
+        for doc_terms in docs:
+            df_counts.update(set(doc_terms))
+        return {
+            term: math.log((1.0 + n_docs) / (1.0 + df)) + 1.0
+            for term, df in df_counts.items()
+        }
+
+    @staticmethod
+    def _compute_tfidf_vector(terms: list[str], idf: dict[str, float]) -> dict[str, float]:
         counts = Counter(terms)
         return {
-            term: tf * self._idf[term]
+            term: (1.0 + math.log(tf)) * idf[term]
             for term, tf in counts.items()
-            if term in self._idf
+            if term in idf and tf > 0
         }
 
     def _load_policies(self) -> None:
@@ -255,19 +361,20 @@ class HybridPolicyRetriever:
 
         self.sections = loaded_sections
         ordered_per_section = [_ordered_tokens(sec.searchable_text) for sec in self.sections]
-        self._section_tokens = [set(toks) for toks in ordered_per_section]
-        ngram_docs = [_ngrams(toks) for toks in ordered_per_section]
+        self._section_terms = [set(_expand_concepts(toks)) for toks in ordered_per_section]
 
-        n_docs = len(ngram_docs)
-        df_counts: Counter[str] = Counter()
-        for doc_grams in ngram_docs:
-            df_counts.update(set(doc_grams))
+        word_docs = [_word_and_concept_ngrams(toks) for toks in ordered_per_section]
+        char_docs = [_char_ngrams(toks) for toks in ordered_per_section]
 
-        self._idf = {
-            term: math.log((1.0 + n_docs) / (1.0 + df)) + 1.0
-            for term, df in df_counts.items()
-        }
-        self._section_vectors = [self._compute_tfidf_vector(doc) for doc in ngram_docs]
+        self._word_idf = self._build_idf(word_docs)
+        self._char_idf = self._build_idf(char_docs)
+
+        self._section_word_vectors = [
+            self._compute_tfidf_vector(doc, self._word_idf) for doc in word_docs
+        ]
+        self._section_char_vectors = [
+            self._compute_tfidf_vector(doc, self._char_idf) for doc in char_docs
+        ]
         logger.info("Loaded %d policy sections from %d files.", len(self.sections), len(md_files))
 
     def search(
@@ -284,26 +391,36 @@ class HybridPolicyRetriever:
             return []
 
         query_ordered = _ordered_tokens(query.strip())
-        query_tokens = set(query_ordered)
-        if not query_tokens:
+        query_terms = set(_expand_concepts(query_ordered))
+        if not query_terms:
             return []
 
-        query_vector = self._compute_tfidf_vector(_ngrams(query_ordered))
+        query_word_vec = self._compute_tfidf_vector(
+            _word_and_concept_ngrams(query_ordered), self._word_idf
+        )
+        query_char_vec = self._compute_tfidf_vector(
+            _char_ngrams(query_ordered), self._char_idf
+        )
+
         category_key = (category or "").strip()
         preferred_ids = CATEGORY_POLICY_HINTS.get(category_key, set())
 
         scored_candidates: list[tuple[float, PolicySection]] = []
         for idx, section in enumerate(self.sections):
-            tfidf_score = _cosine_similarity(query_vector, self._section_vectors[idx])
-            overlap = query_tokens & self._section_tokens[idx]
-            keyword_score = len(overlap) / len(query_tokens)
+            word_sim = _cosine_similarity(query_word_vec, self._section_word_vectors[idx])
+            char_sim = _cosine_similarity(query_char_vec, self._section_char_vectors[idx])
+            overlap = query_terms & self._section_terms[idx]
+            keyword_score = len(overlap) / len(query_terms)
 
-            # Require real lexical and TF-IDF grounding before any category tie-break
-            base_score = (0.60 * tfidf_score) + (0.40 * keyword_score)
-            if base_score < self.min_score or len(overlap) == 0:
+            # Require genuine token/concept overlap before scoring or category tie-break
+            if len(overlap) == 0:
                 continue
 
-            final_score = base_score + (0.05 if section.policy_id in preferred_ids else 0.0)
+            base_score = (0.45 * word_sim) + (0.25 * char_sim) + (0.30 * keyword_score)
+            if base_score < self.min_score:
+                continue
+
+            final_score = base_score + (0.04 if section.policy_id in preferred_ids else 0.0)
             scored_candidates.append((final_score, section))
 
         # Keep the single best section per policy document to maximize breadth of evidence

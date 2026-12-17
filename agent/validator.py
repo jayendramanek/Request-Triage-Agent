@@ -2,12 +2,32 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from agent.schemas import ExtractedInformation, RequestCategory, ValidationResult
 
 _PLACEHOLDER_VALUES = frozenset(
-    {"something", "anything", "none", "null", "n/a", "na", "unknown", "unspecified"}
+    {
+        "something",
+        "anything",
+        "none",
+        "null",
+        "n/a",
+        "na",
+        "unknown",
+        "unspecified",
+        "something happened",
+        "something concerning happened",
+        "something concerning",
+        "an issue",
+        "a matter",
+        "a workplace matter",
+    }
+)
+_VAGUE_CONCERN_RE = re.compile(
+    r"^(something|anything)(\s+concerning)?(\s+happened)?\.?$",
+    re.IGNORECASE,
 )
 
 
@@ -18,7 +38,9 @@ def _has_meaningful_value(value: str | None) -> bool:
     cleaned = value.strip()
     if not cleaned:
         return False
-    return cleaned.lower() not in _PLACEHOLDER_VALUES
+    if cleaned.lower() in _PLACEHOLDER_VALUES:
+        return False
+    return not _VAGUE_CONCERN_RE.match(cleaned)
 
 
 def validate_request(

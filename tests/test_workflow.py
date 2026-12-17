@@ -16,7 +16,7 @@ COI_REF = PolicyReference(
     policy_id="POL-001",
     policy_title="Conflict of Interest Policy",
     source_filename="conflict_of_interest_policy.md",
-    relevant_excerpt="[Disclosure Expectations] Employees must promptly disclose any situation that may create an actual or perceived conflict of interest.",
+    relevant_excerpt="[2. Disclosure Expectations] Employees must promptly disclose any situation that may create an actual or perceived conflict of interest before participating in or influencing a related business decision.",
 )
 
 CASE_REF = PolicyReference(
@@ -30,7 +30,7 @@ REPORT_REF = PolicyReference(
     policy_id="POL-004",
     policy_title="Reporting Concerns Policy",
     source_filename="reporting_concerns_policy.md",
-    relevant_excerpt="[How to Submit a New Concern] Submit a new concern through the official Concern Intake Channel with a description and approximate incident date.",
+    relevant_excerpt="[2. How to Submit a New Concern] Employees who observe or suspect a workplace, ethics, or policy violation should submit a new concern through the official Concern Intake Channel (Ethics and Compliance Intake Portal or dedicated Integrity Helpline).",
 )
 
 

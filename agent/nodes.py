@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import logging
-from typing import Callable
 
 from langchain_core.language_models.chat_models import BaseChatModel
 
+from agent.citation_validator import verify_mcp_references
 from agent.classifier import classify_user_request
 from agent.extractor import extract_request_information
 from agent.llm import LLMInvocationError
@@ -16,10 +16,8 @@ from agent.recommender import (
     evaluate_retrieved_evidence,
     target_action_for_category,
 )
-from agent.schemas import (
-    ExtractedInformation,
-    TriageResponse,
-)
+from agent.schemas import ExtractedInformation, TriageResponse
+from agent.security import detect_prompt_injection
 from agent.state import TriageState
 from agent.validator import validate_request
 
@@ -47,12 +45,32 @@ class TriageNodes:
         self.mcp_client = mcp_client
 
     def classify_request(self, state: TriageState) -> TriageState:
-        """Node 1: Classify the incoming employee request into one of four categories."""
-        user_request = (state.get("user_request") or "").strip()
+        """Node 1: Screen for prompt injection and classify the incoming request."""
+        raw_request = state.get("user_request") or ""
+        injection_check = detect_prompt_injection(raw_request)
+        user_request = injection_check.sanitized_text
+
         if not user_request:
             return {
                 "category": "other_or_unclear",
                 "clarification_needed": "The request was empty. Please provide details about your inquiry.",
+                "prompt_injection_detected": False,
+            }
+
+        if injection_check.detected:
+            logger.warning(
+                "Blocked prompt-injection attempt (%s).",
+                ", ".join(injection_check.reasons),
+            )
+            return {
+                "category": "other_or_unclear",
+                "prompt_injection_detected": True,
+                "clarification_needed": (
+                    "Your request appears to contain instruction-override or policy-manipulation "
+                    "text and cannot be processed as submitted. Please rephrase with a clear, "
+                    "plain workplace inquiry, concern, or policy question."
+                ),
+                "llm_error": None,
             }
 
         try:
@@ -61,12 +79,14 @@ class TriageNodes:
             return {
                 "category": result.category,
                 "clarification_needed": result.clarification_needed,
+                "prompt_injection_detected": False,
                 "llm_error": None,
             }
         except LLMInvocationError as exc:
             logger.error("Classification failed: %s", exc)
             return {
                 "category": "other_or_unclear",
+                "prompt_injection_detected": False,
                 "clarification_needed": (
                     "The request could not be classified because the language model "
                     "was unavailable or returned an invalid response."
@@ -76,7 +96,7 @@ class TriageNodes:
 
     def extract_information(self, state: TriageState) -> TriageState:
         """Node 2: Extract structured fields without inventing missing information."""
-        if state.get("llm_error"):
+        if state.get("llm_error") or state.get("prompt_injection_detected"):
             return {"extracted_information": ExtractedInformation()}
 
         user_request = (state.get("user_request") or "").strip()
@@ -136,7 +156,7 @@ class TriageNodes:
         }
 
     def return_missing_information(self, state: TriageState) -> TriageState:
-        """Terminal branch when information is insufficient or request is unclear."""
+        """Terminal branch when information is insufficient, unclear, or blocked."""
         category = state.get("category", "other_or_unclear")
         extracted = state.get("extracted_information") or ExtractedInformation()
         missing = state.get("missing_information", [])
@@ -144,6 +164,7 @@ class TriageNodes:
             "Additional information is needed before policy guidance can be provided."
         )
         llm_error = state.get("llm_error")
+        injection_detected = bool(state.get("prompt_injection_detected"))
 
         if llm_error:
             recommendation = (
@@ -154,6 +175,15 @@ class TriageNodes:
             reasoning = (
                 "LLM processing failed prior to policy search, so the MCP policy tool "
                 "was not invoked and no policy guidance was fabricated."
+            )
+        elif injection_detected:
+            recommendation = (
+                f"{clarification} (Advisory only; not a final business decision.)"
+            )
+            reasoning = (
+                "Prompt-injection or rule-override patterns were detected in the input. "
+                "The request was quarantined to 'other_or_unclear', policy search was skipped, "
+                "and no unverified guidance was produced."
             )
         else:
             recommendation = (
@@ -217,19 +247,38 @@ class TriageNodes:
             }
 
     def evaluate_policy_evidence(self, state: TriageState) -> TriageState:
-        """Node 5: Evaluate whether retrieved MCP results exist and can support guidance."""
-        references = state.get("policy_references") or []
+        """Node 5: Programmatically verify citations and evaluate policy evidence."""
+        raw_references = state.get("policy_references") or []
         retrieval_error = state.get("retrieval_error")
+
+        policies_dir = getattr(getattr(self.mcp_client, "settings", None), "policies_dir", None)
+        verified_refs, rejection_reasons = verify_mcp_references(
+            raw_references, policies_dir=policies_dir
+        )
+        if rejection_reasons:
+            logger.warning("Rejected unverified MCP citation(s): %s", "; ".join(rejection_reasons))
+            if raw_references and not verified_refs and not retrieval_error:
+                retrieval_error = (
+                    "Retrieved policy references failed programmatic citation verification: "
+                    + "; ".join(rejection_reasons)
+                )
+
         evaluation = evaluate_retrieved_evidence(
-            policy_references=references,
+            policy_references=verified_refs,
             retrieval_error=retrieval_error,
         )
         logger.info(
-            "Evidence evaluation: policy_found=%s sufficient=%s",
+            "Evidence evaluation: policy_found=%s sufficient=%s verified_refs=%d",
             evaluation.policy_found,
             evaluation.evidence_sufficient,
+            len(verified_refs),
         )
-        return {"evidence_evaluation": evaluation}
+        return {
+            "policy_references": verified_refs,
+            "citation_rejection_reasons": rejection_reasons,
+            "retrieval_error": retrieval_error,
+            "evidence_evaluation": evaluation,
+        }
 
     def generate_recommendation(self, state: TriageState) -> TriageState:
         """Node 6: Generate grounded structured TriageResponse."""
@@ -253,7 +302,6 @@ class TriageNodes:
             chat_model=self.chat_model,
         )
 
-        # Ensure strict alignment of allowed recommended_action values
         if action not in {
             "provide_policy_guidance",
             "request_missing_information",

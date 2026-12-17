@@ -8,6 +8,7 @@ import logging
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from agent.citation_validator import validate_output_citations
 from agent.llm import LLMInvocationError, invoke_structured_llm
 from agent.prompts import RECOMMENDATION_SYSTEM_PROMPT
 from agent.schemas import (
@@ -18,6 +19,7 @@ from agent.schemas import (
     RecommendedAction,
     RequestCategory,
 )
+from agent.security import wrap_untrusted_request
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,26 @@ def evaluate_retrieved_evidence(
         requires_human_review=False,
         evaluation_summary=f"Retrieved {len(policy_references)} relevant policy reference(s).",
     )
+
+
+def _deterministic_excerpt_fallback(
+    policy_references: list[PolicyReference],
+    reason_prefix: str,
+) -> tuple[str, str]:
+    """Build a strictly grounded response directly from verified MCP excerpts."""
+    citations = "; ".join(
+        f"{ref.policy_id} ({ref.source_filename})" for ref in policy_references
+    )
+    top_excerpt = policy_references[0].relevant_excerpt
+    recommendation = (
+        f"Based on the retrieved synthetic policy {citations}, review the following "
+        f"guidance: {top_excerpt} (Advisory only; not a final business decision.)"
+    )
+    reasoning = (
+        f"Policy search returned {len(policy_references)} verified reference(s) ({citations}). "
+        f"{reason_prefix}"
+    )
+    return recommendation, reasoning
 
 
 def build_grounded_recommendation(
@@ -107,8 +129,9 @@ def build_grounded_recommendation(
 
     # Cases A and C: Retrieved policies exist -> evaluate relevance with LLM
     evidence_payload = [ref.model_dump() for ref in policy_references]
+    wrapped_request = wrap_untrusted_request(user_request)
     prompt_content = (
-        f"Employee request: {user_request.strip()}\n"
+        f"Employee request:\n{wrapped_request}\n"
         f"Category: {category}\n"
         f"Extracted information: {extracted_information.model_dump_json()}\n"
         f"Retrieved policy references (JSON):\n{json.dumps(evidence_payload, indent=2)}"
@@ -120,6 +143,28 @@ def build_grounded_recommendation(
 
     try:
         synth = invoke_structured_llm(chat_model, RecommendationOutput, messages)
+
+        # Programmatic citation validation against MCP-returned PolicyReference list
+        citation_check = validate_output_citations(
+            texts=[synth.recommendation, synth.reasoning],
+            allowed_references=policy_references,
+        )
+        if not citation_check.is_valid:
+            logger.warning(
+                "Blocked hallucinated citations from LLM output: ids=%s files=%s",
+                citation_check.invalid_policy_ids,
+                citation_check.invalid_filenames,
+            )
+            recommendation, reasoning = _deterministic_excerpt_fallback(
+                policy_references=policy_references,
+                reason_prefix=(
+                    "Generated LLM prose cited unverified policy source(s) "
+                    f"({', '.join(citation_check.invalid_policy_ids + citation_check.invalid_filenames)}) "
+                    "not returned by MCP, so output was replaced with verified excerpt citations."
+                ),
+            )
+            return action, recommendation, reasoning, evidence_evaluation.evidence_sufficient
+
         if not synth.evidence_sufficient:
             recommendation = (
                 f"{synth.recommendation} Because retrieved policy evidence is not fully "
@@ -131,17 +176,8 @@ def build_grounded_recommendation(
         return action, synth.recommendation, synth.reasoning, True
     except LLMInvocationError as exc:
         logger.warning("Falling back to deterministic recommendation synthesis: %s", exc)
-        # Safe fallback strictly summarizing the returned MCP excerpts without inventing anything
-        citations = "; ".join(
-            f"{ref.policy_id} ({ref.source_filename})" for ref in policy_references
-        )
-        top_excerpt = policy_references[0].relevant_excerpt
-        recommendation = (
-            f"Based on the retrieved synthetic policy {citations}, review the following "
-            f"guidance: {top_excerpt} (Advisory only; not a final business decision.)"
-        )
-        reasoning = (
-            f"Policy search returned {len(policy_references)} reference(s) ({citations}). "
-            f"LLM synthesis fell back to direct policy excerpt presentation due to: {exc}"
+        recommendation, reasoning = _deterministic_excerpt_fallback(
+            policy_references=policy_references,
+            reason_prefix=f"LLM synthesis fell back to direct policy excerpt presentation due to: {exc}",
         )
         return action, recommendation, reasoning, evidence_evaluation.evidence_sufficient

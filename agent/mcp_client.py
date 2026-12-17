@@ -148,4 +148,9 @@ class MCPPolicyClient:
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(asyncio.run, self.search_policy(query=query, category=category))
-            return future.result(timeout=self.settings.mcp_request_timeout_seconds + 2.0)
+            try:
+                return future.result(timeout=self.settings.mcp_request_timeout_seconds + 2.0)
+            except concurrent.futures.TimeoutError as exc:
+                raise MCPConnectionError(
+                    f"MCP policy search timed out after {self.settings.mcp_request_timeout_seconds:.1f} seconds."
+                ) from exc

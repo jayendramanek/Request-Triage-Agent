@@ -53,6 +53,55 @@ def test_unsupported_request_returns_controlled_empty_result() -> None:
     assert results == []
 
 
+def test_unsupported_parental_leave_returns_empty_result() -> None:
+    retriever = HybridPolicyRetriever()
+    results = retriever.search(
+        query="How many days of parental leave do employees get?",
+        category="policy_guidance",
+    )
+    assert results == []
+
+
+def test_paraphrased_retaliation_and_confidentiality_query() -> None:
+    retriever = HybridPolicyRetriever()
+    results = retriever.search(
+        query="Will I be penalized or fired if I speak up about misconduct privately?",
+        category="policy_guidance",
+    )
+    assert len(results) >= 1
+    assert any(item["policy_id"] == "POL-004" for item in results)
+
+
+def test_paraphrased_conflict_of_interest_supplier_query() -> None:
+    retriever = HybridPolicyRetriever()
+    results = retriever.search(
+        query="My supervisor has a side business with a supplier, do I need to declare it?",
+        category="policy_guidance",
+    )
+    assert len(results) >= 1
+    assert results[0]["policy_id"] == "POL-001"
+
+
+def test_paraphrased_duplicate_ticket_query() -> None:
+    retriever = HybridPolicyRetriever()
+    results = retriever.search(
+        query="I opened a ticket two weeks ago and got no reply, should I file a second one?",
+        category="existing_case_follow_up",
+    )
+    assert len(results) >= 1
+    assert results[0]["policy_id"] == "POL-002"
+
+
+def test_paraphrased_human_escalation_query() -> None:
+    retriever = HybridPolicyRetriever()
+    results = retriever.search(
+        query="When do HR or compliance specialists step in to review an ambiguous inquiry?",
+        category="policy_guidance",
+    )
+    assert len(results) >= 1
+    assert any(item["policy_id"] == "POL-003" for item in results)
+
+
 def test_mcp_tool_handles_invalid_or_empty_query_gracefully() -> None:
     payload = search_policy(query="   ", category="policy_guidance")
     assert payload["results"] == []
