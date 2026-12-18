@@ -464,7 +464,7 @@ Verified test modules:
 - `tests/test_validation.py` (10 passed): all deterministic category rules (`new_request`, `existing_case_follow_up`, `policy_guidance`, `other_or_unclear`, placeholder rejection).
 - `tests/test_workflow.py` (13 passed): all 4 core assessment scenarios plus complete/partial/missing variants, insufficient evidence handling, malformed LLM output, and malformed MCP output.
 
-In addition, **14 live end-to-end queries** were executed inside the Docker `triage-agent` container against `triage-ollama` (`qwen2.5:7b`) and the real MCP STDIO server (`14/14` completed with zero crashes or retrieval errors, verifying grounded guidance, duplicate-case follow-up advice, missing-info MCP skipping, unclear-request handling, and non-hallucination on out-of-scope topics).
+In addition, **25 live end-to-end employee queries** were executed inside the Docker `app` container against `triage-ollama` (`qwen2.5:7b`) and the real MCP STDIO server (`25/25` completed with zero crashes or retrieval errors, covering direct & paraphrased policy guidance, complete/incomplete new requests, vague concern rejection, existing-case follow-ups, unclear inquiries, out-of-scope topics returning `[]`, and immediate prompt-injection blocking).
 
 ---
 

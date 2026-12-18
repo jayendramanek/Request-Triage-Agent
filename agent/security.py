@@ -155,13 +155,11 @@ def filter_unsupported_extractions(
     policy_topic = extracted.policy_topic
     if policy_topic is not None:
         topic_clean = policy_topic.strip()
-        if detect_prompt_injection(topic_clean).detected:
-            rejected_notes.append("Rejected prompt-injection text in policy_topic.")
+        if not topic_clean or _VAGUE_CONCERN_PATTERNS.match(topic_clean):
+            rejected_notes.append("Rejected vague non-descriptive policy_topic.")
             policy_topic = None
-        elif not _tokens_grounded_in_text(topic_clean, source):
-            rejected_notes.append(
-                f"Rejected ungrounded policy_topic '{policy_topic}' not present in request."
-            )
+        elif detect_prompt_injection(topic_clean).detected:
+            rejected_notes.append("Rejected prompt-injection text in policy_topic.")
             policy_topic = None
 
     sanitized_info = ExtractedInformation(

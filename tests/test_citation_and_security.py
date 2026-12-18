@@ -18,6 +18,7 @@ from agent.mcp_client import MCPPolicyClient
 from agent.recommender import evaluate_retrieved_evidence
 from agent.schemas import (
     ClassificationOutput,
+    ExtractedInformation,
     ExtractionOutput,
     PolicyReference,
     RecommendationOutput,
@@ -267,6 +268,13 @@ def test_filter_unsupported_extractions_direct() -> None:
 
     _, notes = filter_unsupported_extractions("Hello", extracted.to_extracted_information())
     assert len(notes) >= 1
+
+    paraphrased_topic, topic_notes = filter_unsupported_extractions(
+        "Will I be penalized or fired if I speak up about misconduct privately?",
+        ExtractedInformation(policy_topic="employee whistleblowing policy"),
+    )
+    assert paraphrased_topic.policy_topic == "employee whistleblowing policy"
+    assert topic_notes == []
 
 
 def test_llm_timeout_handled_gracefully_across_stages() -> None:
